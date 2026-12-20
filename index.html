@@ -1927,7 +1927,7 @@ function saveAll(){persist();if(window.PNCloud?.session)pnCloudSave(true);else i
 window.saveAll=saveAll;
 
 // Pars Niroo Supabase integration (browser-safe publishable key only)
-// Pars Niroo V14.76: record-level, offline-first Supabase synchronization.
+// Pars Niroo V14.77: hardened record-level, offline-first Supabase synchronization.
 (function(){
  const URL='https://aonpphbmrippruphtlab.supabase.co';
  const KEY='sb_publishable_ACZFpS5GhysnZcSTkmI1fA_3cZgVHOC';
@@ -1960,24 +1960,71 @@ window.saveAll=saveAll;
  function setOutbox(a){writeObj(OUTBOX_KEY,a.slice(-5000))}
  function canonical(v){if(Array.isArray(v))return v.map(canonical);if(v&&typeof v==='object'){const o={};Object.keys(v).sort().forEach(k=>o[k]=canonical(v[k]));return o}return v}
  function fingerprint(v){const str=JSON.stringify(canonical(v));let h1=2166136261,h2=5381;for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);h1=Math.imul(h1^c,16777619);h2=Math.imul(h2,33)^c}return (h1>>>0).toString(36)+'.'+(h2>>>0).toString(36)+'.'+str.length}
- function queueDiff(before,after){const base=getBase(),out=getOutbox(),idx=new Map(out.map((x,i)=>[recordKey(x.record_type,x.record_id),i]));const keys=new Set([...Object.keys(before||{}),...Object.keys(after||{})]);for(const k of keys){const bv=before?.[k],av=after?.[k],bh=typeof bv==='string'?bv:(bv?fingerprint(bv):null),ah=av?fingerprint(av):null;if(bh===ah)continue;let rec=av||bv;if(typeof rec==='string'){const parts=k.split('\u001f');rec={record_type:parts[0],record_id:parts.slice(1).join('\u001f')}}if(!rec)continue;const op={record_type:rec.record_type,record_id:rec.record_id,payload:av?.payload??null,is_deleted:!av,base_revision:Number(base.revisions?.[k]||0),device_id:deviceId,op_id:deviceId+'-'+Date.now()+'-'+Math.random().toString(36).slice(2,10)};const i=idx.get(k);if(i!==undefined){op.base_revision=out[i].base_revision;out[i]=op}else{idx.set(k,out.length);out.push(op)}}setOutbox(out)}
+ function queueDiff(before,after){
+  const base=getBase(),out=getOutbox(),idx=new Map(out.map((x,i)=>[recordKey(x.record_type,x.record_id),i]));
+  const keys=new Set([...Object.keys(before||{}),...Object.keys(after||{})]);
+  for(const k of keys){
+   const bv=before?.[k],av=after?.[k];
+   const bh=typeof bv==='string'?bv:(bv?fingerprint(bv):null),ah=av?fingerprint(av):null;
+   if(bh===ah)continue;
+   let rec=av||bv;
+   if(typeof rec==='string'){const parts=k.split('\u001f');rec={record_type:parts[0],record_id:parts.slice(1).join('\u001f')}}
+   if(!rec)continue;
+   const i=idx.get(k),pending=i!==undefined?out[i]:null;
+   const op={
+    record_type:rec.record_type,record_id:rec.record_id,payload:av?.payload??null,is_deleted:!av,
+    base_revision:pending?Number(pending.base_revision||0):Number(base.revisions?.[k]||0),
+    device_id:deviceId,
+    op_id:pending?.op_id||deviceId+'-'+Date.now()+'-'+Math.random().toString(36).slice(2,10)
+   };
+   if(i!==undefined)out[i]=op;else{idx.set(k,out.length);out.push(op)}
+  }
+  setOutbox(out);
+ }
  function captureLocal(st){const now=splitState(st);const previous=getCapture();if(previous)queueDiff(previous,now);else{const base=getBase();if(Object.keys(base.records||{}).length)queueDiff(base.records,now);else queueDiff({},now)}const hashes={};Object.keys(now).forEach(k=>hashes[k]=fingerprint(now[k]));writeObj(CAPTURE_KEY,hashes)}
  function recordsToState(records){const st={};const arrs=new Set();Object.values(records||{}).forEach(r=>{if(r.is_deleted)return;if(r.record_type==='__root__'){st[r.record_id]=clone(r.payload);return}arrs.add(r.record_type);if(r.record_id!==ARRAY_META){(st[r.record_type]??=[]).push(clone(r.payload))}});arrs.forEach(k=>{st[k]=st[k]||[]});Object.keys(st).forEach(k=>{if(Array.isArray(st[k]))st[k].sort((a,b)=>String(a?.createdAt||a?.date||a?.id||'').localeCompare(String(b?.createdAt||b?.date||b?.id||'')))});return st}
  function normalizeRemote(rows){const records={},revisions={};(rows||[]).forEach(r=>{const k=recordKey(r.record_type,r.record_id);records[k]={record_type:r.record_type,record_id:r.record_id,payload:r.payload,is_deleted:!!r.is_deleted};revisions[k]=Number(r.revision||0)});return {records,revisions}}
  async function getRemote(){const rows=await request('accounting_sync_records?select=record_type,record_id,payload,revision,is_deleted,updated_at&order=record_type.asc,record_id.asc',{method:'GET'});return normalizeRemote(Array.isArray(rows)?rows:[])}
  async function getLegacyRow(){const rows=await request('accounting_data?select=id,user_id,data,updated_at&user_id=eq.'+encodeURIComponent(session.user.id)+'&limit=1',{method:'GET'});return Array.isArray(rows)?rows[0]||null:null}
  async function applyBatch(ops){if(!ops.length)return {applied:0,conflicts:[]};return await request('rpc/pn_sync_apply_batch',{method:'POST',body:JSON.stringify({p_ops:ops})})}
- function mergeRemote(remote){const local=splitState(window.state||{}),base=getBase(),merged={},conflicts=[];const keys=new Set([...Object.keys(remote.records||{}),...Object.keys(local),...Object.keys(base.records||{})]);const newOps=[];for(const k of keys){const l=local[k],rawR=remote.records[k],rawB=base.records?.[k],r=rawR?.is_deleted?undefined:rawR,b=rawB?.is_deleted?undefined:rawB;const lc=!equal(l,b),rc=!equal(r,b);if(lc&&rc&&!equal(l,r)){if(l){merged[k]=l;newOps.push({record_type:l.record_type,record_id:l.record_id,payload:l.payload,is_deleted:false,base_revision:Number(remote.revisions[k]||0),device_id:deviceId,op_id:deviceId+'-conflict-'+Date.now()+'-'+Math.random().toString(36).slice(2,7)})}else if(b){newOps.push({record_type:b.record_type,record_id:b.record_id,payload:null,is_deleted:true,base_revision:Number(remote.revisions[k]||0),device_id:deviceId,op_id:deviceId+'-delete-'+Date.now()+'-'+Math.random().toString(36).slice(2,7)})}conflicts.push(k)}else if(lc){if(l){merged[k]=l;newOps.push({record_type:l.record_type,record_id:l.record_id,payload:l.payload,is_deleted:false,base_revision:Number(remote.revisions[k]||0),device_id:deviceId,op_id:deviceId+'-local-'+Date.now()+'-'+Math.random().toString(36).slice(2,7)})}else if(b){newOps.push({record_type:b.record_type,record_id:b.record_id,payload:null,is_deleted:true,base_revision:Number(remote.revisions[k]||0),device_id:deviceId,op_id:deviceId+'-localdel-'+Date.now()+'-'+Math.random().toString(36).slice(2,7)})}}else if(r){merged[k]=r}}
- const st=recordsToState(merged);window.state=st;try{normalizeState?.()}catch(e){console.warn('V14.76 normalization after merge',e)}localStorage.setItem('parsniroo_v13',JSON.stringify(window.state));const fresh=splitState(window.state);const freshHashes={};Object.keys(fresh).forEach(k=>freshHashes[k]=fingerprint(fresh[k]));writeObj(CAPTURE_KEY,freshHashes);writeObj(BASE_KEY,{records:remote.records||{},revisions:remote.revisions||{}});const remoteLive=Object.fromEntries(Object.entries(remote.records||{}).filter(([,v])=>!v.is_deleted));queueDiff(remoteLive,fresh);if(newOps.length){const q=getOutbox();const map=new Map(q.map(x=>[recordKey(x.record_type,x.record_id),x]));newOps.forEach(op=>map.set(recordKey(op.record_type,op.record_id),op));setOutbox([...map.values()]);}return {conflicts,localRecords:Object.keys(fresh).length}}
+ function mergeRemote(remote){
+  const local=splitState(window.state||{}),base=getBase(),merged={},conflicts=[];
+  const keys=new Set([...Object.keys(remote.records||{}),...Object.keys(local),...Object.keys(base.records||{})]);
+  for(const k of keys){
+   const l=local[k],rawR=remote.records[k],rawB=base.records?.[k];
+   const r=rawR?.is_deleted?undefined:rawR,b=rawB?.is_deleted?undefined:rawB;
+   const lc=!equal(l,b),rc=!equal(r,b);
+   if(lc&&rc&&!equal(l,r)){
+    // Keep this device's latest local edit as the next server operation.
+    // The SQL RPC archives the current server revision before accepting it.
+    if(l)merged[k]=l;
+    conflicts.push(k);
+   }else if(lc){
+    if(l)merged[k]=l;
+   }else if(r)merged[k]=r;
+  }
+  const st=recordsToState(merged);
+  window.state=st;
+  try{normalizeState?.()}catch(e){console.warn('V14.77 normalization after merge',e)}
+  localStorage.setItem('parsniroo_v13',JSON.stringify(window.state));
+  const fresh=splitState(window.state),freshHashes={};
+  Object.keys(fresh).forEach(k=>freshHashes[k]=fingerprint(fresh[k]));
+  writeObj(CAPTURE_KEY,freshHashes);
+  writeObj(BASE_KEY,{records:remote.records||{},revisions:remote.revisions||{}});
+  const remoteLive=Object.fromEntries(Object.entries(remote.records||{}).filter(([,v])=>!v.is_deleted));
+  // One diff pass only: avoids creating a second operation for the same merge.
+  queueDiff(remoteLive,fresh);
+  return {conflicts,localRecords:Object.keys(fresh).length};
+ }
  async function migrateLegacyIfNeeded(remote){if(Object.keys(remote.records||{}).length)return remote;const row=await getLegacyRow();if(!row?.data||typeof row.data!=='object')return remote;const legacy=splitState(row.data);const ops=Object.values(legacy).map(r=>({record_type:r.record_type,record_id:r.record_id,payload:r.payload,is_deleted:false,base_revision:0,device_id:deviceId,op_id:deviceId+'-legacy-'+Math.random().toString(36).slice(2,10)}));await applyBatch(ops);return await getRemote()}
- async function syncNow(manual=false){if(!session)return false;if(syncPromise){if(manual)await syncPromise;return !!syncPromise}syncPromise=(async()=>{cloudBusy=true;setSync('saving','در حال ادغام تغییرات دستگاه‌ها...');try{let remote=await getRemote();remote=await migrateLegacyIfNeeded(remote);const merged=mergeRemote(remote);let q=getOutbox();if(q.length){const batch=q.slice(0,250);const result=await applyBatch(batch);const sent=new Set(batch.map(x=>x.op_id));setOutbox(getOutbox().filter(x=>!sent.has(x.op_id)));remote=await getRemote();const post=mergeRemote(remote);q=getOutbox();if(q.length){const b2=q.slice(0,250);await applyBatch(b2);const sent2=new Set(b2.map(x=>x.op_id));setOutbox(getOutbox().filter(x=>!sent2.has(x.op_id)));remote=await getRemote();mergeRemote(remote)}const conflictCount=(result?.conflicts||[]).length+(merged.conflicts||[]).length;if(conflictCount)setSync('pending','تعارض ثبت شد؛ نسخه قبلی در تاریخچه محفوظ است');else setSync('sync','اطلاعات دستگاه‌ها ادغام شد')}else setSync('sync','اطلاعات دستگاه‌ها ادغام شد');lastCloudSave=new Date().toLocaleString('fa-IR');localStorage.setItem('parsniroo_last_cloud_save_v13',lastCloudSave);if(manual)msg('همگام‌سازی انجام شد؛ تغییرات مستقل ادغام شدند و نسخه‌های قبلی اسناد حفظ شدند.');return true}catch(e){setSync('error','همگام‌سازی ناموفق؛ تغییرات محلی در صف باقی ماند');msg('همگام‌سازی دیتاسنتر ناموفق بود: '+e.message+' | اطلاعات محلی و صف ارسال محفوظ است. بررسی کنید SQL نسخه 14.76 در Supabase اجرا شده باشد.');if(manual)console.error('V14.76 sync failed',e);return false}finally{cloudBusy=false;syncPromise=null}})();return syncPromise}
+ async function syncNow(manual=false){if(!session)return false;if(syncPromise){return await syncPromise}syncPromise=(async()=>{cloudBusy=true;setSync('saving','در حال ادغام تغییرات دستگاه‌ها...');try{let remote=await getRemote();remote=await migrateLegacyIfNeeded(remote);const merged=mergeRemote(remote);let q=getOutbox();if(q.length){const batch=q.slice(0,250);const result=await applyBatch(batch);const sent=new Set(batch.map(x=>x.op_id));setOutbox(getOutbox().filter(x=>!sent.has(x.op_id)));remote=await getRemote();const post=mergeRemote(remote);q=getOutbox();if(q.length){const b2=q.slice(0,250);await applyBatch(b2);const sent2=new Set(b2.map(x=>x.op_id));setOutbox(getOutbox().filter(x=>!sent2.has(x.op_id)));remote=await getRemote();mergeRemote(remote)}const conflictCount=(result?.conflicts||[]).length+(merged.conflicts||[]).length;if(conflictCount)setSync('pending','تعارض ثبت شد؛ نسخه قبلی در تاریخچه محفوظ است');else setSync('sync','اطلاعات دستگاه‌ها ادغام شد')}else setSync('sync','اطلاعات دستگاه‌ها ادغام شد');lastCloudSave=new Date().toLocaleString('fa-IR');localStorage.setItem('parsniroo_last_cloud_save_v13',lastCloudSave);if(manual)msg('همگام‌سازی انجام شد؛ تغییرات مستقل ادغام شدند. در صورت تعارض، نسخه قبلی در تاریخچه سرور نگهداری شده است.');return true}catch(e){setSync('error','همگام‌سازی ناموفق؛ تغییرات محلی در صف باقی ماند');msg('همگام‌سازی دیتاسنتر ناموفق بود: '+e.message+' | اطلاعات محلی و صف ارسال محفوظ است. بررسی کنید SQL نسخه 14.76 در Supabase اجرا شده باشد.');if(manual)console.error('V14.76 sync failed',e);return false}finally{cloudBusy=false;syncPromise=null}})();return syncPromise}
  function schedulePoll(){clearTimeout(pollTimer);if(!session)return;pollTimer=setTimeout(async()=>{if(document.visibilityState!=='hidden'&&navigator.onLine)await syncNow(false);schedulePoll()},12000)}
  window.PNCloud={config:cfg,get session(){return session},captureLocal:captureLocal,sync:syncNow};
  window.pnOpenCloudModal=function(){const m=document.getElementById('pnCloudModal');if(m)m.style.display='flex';setButtons();msg(session?'اتصال برقرار است. همگام‌سازی خودکار فعال است.':'برای اتصال، با همان ایمیل و رمزی که در Supabase ساختی وارد شو.')};
  window.pnCloseCloudModal=function(){const m=document.getElementById('pnCloudModal');if(m)m.style.display='none'};
  window.pnCloudLogin=async function(){const email=document.getElementById('pnCloudEmail')?.value.trim(),password=document.getElementById('pnCloudPassword')?.value;if(!email||!password){msg('ایمیل و رمز عبور را وارد کن.');return}const b=document.getElementById('pnCloudLoginBtn');if(b)b.disabled=true;msg('در حال ورود و ادغام امن اطلاعات...');try{const x=await auth('token?grant_type=password',{email,password});saveSession({...x,expires_at:Math.floor(Date.now()/1000)+(x.expires_in||3600)});const synced=await syncNow(false);setButtons();if(synced){schedulePoll();msg('ورود انجام شد و اطلاعات محلی و دیتاسنتر با موفقیت ادغام شدند.')}else{msg('ورود به حساب انجام شد، اما همگام‌سازی دیتابیس ناموفق بود. اطلاعات محلی پاک یا جایگزین نشده‌اند. جزئیات خطا در وضعیت همگام‌سازی نمایش داده شده است. اگر جدول‌های همگام‌سازی ساخته نشده‌اند، ابتدا فایل SQL نسخه 14.76 را در Supabase اجرا کنید؛ سپس دکمه «همگام‌سازی اکنون» را بزنید.')}}catch(e){msg('اتصال انجام نشد: '+e.message);setSync('error','خطای اتصال دیتاسنتر')}finally{if(b)b.disabled=false}};
  window.pnCloudSave=async function(manual=false){if(!session){if(manual)window.pnOpenCloudModal();return false}return syncNow(manual)};
- window.pnCloudRestore=async function(){if(!session)return;msg('در حال دریافت تغییرات و ادغام با اطلاعات محلی...');const ok=await syncNow(true);if(ok)msg('دریافت و ادغام انجام شد؛ اطلاعات مستقل دستگاه‌ها حفظ شد. برای اسناد دارای تغییر هم‌زمان، آخرین ثبت سرور اعمال و نسخه قبلی نگهداری می‌شود.')};
+ window.pnCloudRestore=async function(){if(!session)return;msg('در حال دریافت تغییرات و ادغام با اطلاعات محلی...');const ok=await syncNow(true);if(ok)msg('دریافت و ادغام انجام شد؛ اطلاعات مستقل دستگاه‌ها حفظ شد. تعارض‌های هم‌زمان ثبت و نسخه قبلی در تاریخچه نگهداری می‌شود.')};
  window.pnCloudLogout=function(){if(!confirm('از حساب دیتاسنتر خارج شوی؟ اطلاعات محلی و صف تغییرات ارسال‌نشده پاک نمی‌شود.'))return;saveSession(null);clearTimeout(pollTimer);setSync('offline','ذخیره محلی؛ اتصال دیتاسنتر قطع است');msg('خروج انجام شد؛ اطلاعات محلی و تغییرات در انتظار ارسال محفوظ است.')};
  window.addEventListener('online',()=>{if(session)setTimeout(()=>syncNow(false),1000)});
  document.addEventListener('visibilitychange',()=>{if(session&&document.visibilityState==='visible')syncNow(false)});
